@@ -11,10 +11,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog/log"
+	ptypes "github.com/traefik/paerser/types"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/provider"
+	"github.com/traefik/traefik/v3/pkg/provider/kubernetes/k8s"
 	"github.com/traefik/traefik/v3/pkg/tls"
 	"github.com/traefik/traefik/v3/pkg/types"
 	corev1 "k8s.io/api/core/v1"
@@ -24,7 +27,7 @@ import (
 	gatev1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-func (p *Provider) loadHTTPRoute(ctx context.Context, gateways []gatewayWithListeners, route *gatev1.HTTPRoute, conf *dynamic.Configuration, attachedRoutes attachedRoutes, servedRules servedRules, statusReport *statusReport) {
+func (p *Provider) loadHTTPRoute(ctx context.Context, gateways []gatewayWithListeners, route *gatev1.HTTPRoute, conf *dynamic.Configuration, attachedRoutes attachedRoutes, servedRules servedRules, statusReport *StatusReport) {
 	logger := log.Ctx(ctx).With().
 		Str("http_route", route.Name).
 		Str("namespace", route.Namespace).
@@ -83,9 +86,11 @@ func (p *Provider) loadHTTPRoute(ctx context.Context, gateways []gatewayWithList
 				attachedRoutes.Record(ref, kindHTTPRoute, hostnames)
 			}
 
+			routeParentRef := dynamic.MakeKubernetesRef(route, fmt.Sprintf("/spec/parentRefs/%d", match.ParentRefIndex))
+
 			// The ResolvedRefs condition must be reported for every parentRef,
 			// even when the route does not attach to the listener.
-			routerConfs, condition := p.loadHTTPRouteConfiguration(logger.WithContext(ctx), match.GatewayName, match.GatewayNamespace, listener, route, hostnames, statusReport)
+			routerConfs, condition := p.loadHTTPRouteConfiguration(logger.WithContext(ctx), match.GatewayName, match.GatewayNamespace, listener, route, routeParentRef, hostnames, statusReport)
 			if resolvedRefCondition == nil || resolvedRefCondition.Status == metav1.ConditionTrue {
 				resolvedRefCondition = new(condition)
 			}
@@ -126,7 +131,7 @@ type httpRouteRouter struct {
 	Conf *dynamic.Configuration
 }
 
-func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, route *gatev1.HTTPRoute, hostnames []gatev1.Hostname, statusReport *statusReport) ([]httpRouteRouter, metav1.Condition) {
+func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, route *gatev1.HTTPRoute, routeParentRef dynamic.KubernetesRef, hostnames []gatev1.Hostname, statusReport *StatusReport) ([]httpRouteRouter, metav1.Condition) {
 	var routers []httpRouteRouter
 
 	condition := metav1.Condition{
@@ -138,14 +143,46 @@ func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, 
 	}
 
 	for ri, routeRule := range route.Spec.Rules {
-		for _, match := range routeRule.Matches {
+		ruleSource := dynamic.MakeKubernetesRef(route, fmt.Sprintf("/spec/rules/%d", ri))
+
+		var respondingTimeouts *dynamic.RouterRespondingTimeouts
+		if routeRule.Timeouts != nil {
+			if routeRule.Timeouts.Request != nil {
+				// The CRD CEL validation guarantees a valid GEP-2257 duration string.
+				// Both timeouts count from the same instant, so they share a single deadline bounding the whole request.
+				// A zero duration disables the timeout, lifting the entrypoint read and write deadlines, as GEP-1742 requires.
+				if d, err := time.ParseDuration(string(*routeRule.Timeouts.Request)); err != nil {
+					// TODO: Maybe it would be better to handle the error and put the routers in error.
+					log.Ctx(ctx).Error().Err(err).Msg("Ignoring HTTPRoute timeouts.request: invalid duration")
+				} else {
+					respondingTimeouts = &dynamic.RouterRespondingTimeouts{
+						ReadTimeout:  new(ptypes.Duration(d)),
+						WriteTimeout: new(ptypes.Duration(d)),
+					}
+				}
+			}
+		}
+
+		var retry *dynamic.Middleware
+		if routeRule.Retry != nil {
+			retry = createRetry(ctx, routeRule.Retry, p.RetryMaxRequestBodyBytes)
+			retry.Metadata = k8s.NewMetadata(dynamic.MakeKubernetesRef(route, ruleSource.Path+"/retry"))
+		}
+
+		for mi, match := range routeRule.Matches {
 			rule, priority := buildMatchRule(hostnames, match)
 			router := dynamic.Router{
 				// "default" stands for the default rule syntax in Traefik v3, i.e. the v3 syntax.
-				RuleSyntax: "default",
-				Rule:       rule,
-				Priority:   priority + len(route.Spec.Rules) - ri,
-				ParentRefs: listener.RouterNames,
+				RuleSyntax:         "default",
+				Rule:               rule,
+				Priority:           priority + len(route.Spec.Rules) - ri,
+				ParentRefs:         listener.RouterNames,
+				RespondingTimeouts: respondingTimeouts,
+				Metadata: k8s.NewMetadata(
+					routeParentRef,
+					dynamic.MakeKubernetesRef(route, fmt.Sprintf("%s/matches/%d", ruleSource.Path, mi)),
+					listener.ListenerSource,
+				),
 			}
 
 			routerName := makeRouterName(strings.ToLower(kindHTTPRoute), rule, route.Namespace, route.Name, gatewayNamespace, gatewayName, listener.EPName, ri)
@@ -160,11 +197,17 @@ func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, 
 			}
 
 			var err error
-			// TODO loadMiddlewares errors could change the condition.
-			router.Middlewares, err = p.loadMiddlewares(routerConf, route.Namespace, routerName, routeRule.Filters, match.Path)
+			// TODO the filters loading issues should be reported in the route conditions, which is not done yet:
+			//  - an unsupported filter, or an invalid ExtensionRef or URLRewrite filter, makes the rule respond
+			//    with a 500 status, but the route keeps ResolvedRefs=True, whereas the spec requires a warning condition.
+			//    Backend-level filters already report it as ResolvedRefs=False with the InvalidKind reason, see loadService.
+			//  - an invalid RequestMirror backend reference only drops the mirror, as per the spec, but the route keeps
+			//    ResolvedRefs=True, whereas the spec requires ResolvedRefs=False, with the RefNotPermitted reason when
+			//    the reference is not allowed by a ReferenceGrant. This applies to backend-level filters too.
+			router.Middlewares, err = p.loadMiddlewares(ctx, gatewayName, gatewayNamespace, listener, routerConf, routerName, route, ruleSource, routeRule.Filters, match.Path, statusReport)
 			switch {
 			case err != nil:
-				log.Ctx(ctx).Error().Err(err).Msg("Unable to load HTTPRoute filters")
+				log.Ctx(ctx).Debug().Err(err).Msg("Unable to load HTTPRoute filters")
 
 				errWrrName := routerName + "-err-wrr"
 				routerConf.HTTP.Services[errWrrName] = &dynamic.Service{
@@ -177,6 +220,7 @@ func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, 
 							},
 						},
 					},
+					Metadata: k8s.NewServiceMetadata(dynamic.MakeKubernetesRef(route, ruleSource.Path+"/filters")),
 				}
 				router.Service = errWrrName
 
@@ -196,10 +240,17 @@ func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, 
 
 			default:
 				var serviceCondition *metav1.Condition
-				router.Service, serviceCondition = p.loadWRRService(ctx, gatewayName, gatewayNamespace, listener, routerConf, routerName, routeRule, route, match.Path, statusReport)
+				router.Service, serviceCondition = p.loadWRRService(ctx, gatewayName, gatewayNamespace, listener, routerConf, routerName, routeRule, route, ruleSource, match.Path, statusReport)
 				if serviceCondition != nil {
 					condition = *serviceCondition
 				}
+			}
+
+			if err == nil && retry != nil {
+				// The retry middleware comes last, so that only the call to the backend is retried.
+				retryName := routerName + "-retry"
+				routerConf.HTTP.Middlewares[retryName] = retry
+				router.Middlewares = append(router.Middlewares, retryName)
 			}
 
 			p.applyRouterTransform(ctx, &router, route)
@@ -212,7 +263,7 @@ func (p *Provider) loadHTTPRouteConfiguration(ctx context.Context, gatewayName, 
 	return routers, condition
 }
 
-func (p *Provider) loadWRRService(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, conf *dynamic.Configuration, routerName string, routeRule gatev1.HTTPRouteRule, route *gatev1.HTTPRoute, pathMatch *gatev1.HTTPPathMatch, statusReport *statusReport) (string, *metav1.Condition) {
+func (p *Provider) loadWRRService(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, conf *dynamic.Configuration, routerName string, routeRule gatev1.HTTPRouteRule, route *gatev1.HTTPRoute, ruleSource dynamic.KubernetesRef, pathMatch *gatev1.HTTPPathMatch, statusReport *StatusReport) (string, *metav1.Condition) {
 	name := routerName + "-wrr"
 	if _, ok := conf.HTTP.Services[name]; ok {
 		return name, nil
@@ -232,21 +283,36 @@ func (p *Provider) loadWRRService(ctx context.Context, gatewayName, gatewayNames
 					},
 				},
 			},
+			Metadata: k8s.NewServiceMetadata(ruleSource),
 		}
 
 		return name, nil
 	}
 
+	// The backend request timeout is enforced by the transport until the backend response headers are received.
+	// Unlike what GEP-1742 describes, it does not bound reading the response body.
+	// A zero duration disables the timeout, which is the transport default.
+	var responseHeaderTimeout ptypes.Duration
+	if routeRule.Timeouts != nil && routeRule.Timeouts.BackendRequest != nil {
+		// The CRD CEL validation guarantees a valid GEP-2257 duration string.
+		if d, err := time.ParseDuration(string(*routeRule.Timeouts.BackendRequest)); err != nil {
+			log.Ctx(ctx).Error().Err(err).Msg("Ignoring HTTPRoute timeouts.backendRequest: invalid duration")
+		} else {
+			responseHeaderTimeout = ptypes.Duration(d)
+		}
+	}
+
 	var wrr dynamic.WeightedRoundRobin
 	var condition *metav1.Condition
 	for bi, backendRef := range routeRule.BackendRefs {
+		backendSource := dynamic.MakeKubernetesRef(route, fmt.Sprintf("%s/backendRefs/%d", ruleSource.Path, bi))
+
 		// TODO in loadService we need to always return a non-nil serviceName even when there is an error which is not the
 		// usual defacto.
-		svcName, errCondition := p.loadService(gatewayName, gatewayNamespace, listener, conf, routerName, route, bi, backendRef, pathMatch, statusReport)
+		svcName, errCondition := p.loadService(ctx, gatewayName, gatewayNamespace, listener, conf, routerName, route, bi, backendRef, backendSource, ruleSource, pathMatch, responseHeaderTimeout, statusReport)
 		weight := new(int(ptr.Deref(backendRef.Weight, 1)))
 		if errCondition != nil {
-			log.Ctx(ctx).Error().
-				Msgf("Unable to load HTTPRoute backend: %s", errCondition.Message)
+			log.Ctx(ctx).Debug().Msgf("Unable to load HTTPRoute backend: %s", errCondition.Message)
 
 			condition = errCondition
 			wrr.Services = append(wrr.Services, dynamic.WRRService{
@@ -263,13 +329,16 @@ func (p *Provider) loadWRRService(ctx context.Context, gatewayName, gatewayNames
 		})
 	}
 
-	conf.HTTP.Services[name] = &dynamic.Service{Weighted: &wrr}
+	conf.HTTP.Services[name] = &dynamic.Service{
+		Weighted: &wrr,
+		Metadata: k8s.NewServiceMetadata(dynamic.MakeKubernetesRef(route, ruleSource.Path+"/backendRefs")),
+	}
 	return name, condition
 }
 
 // loadService returns a dynamic.Service config corresponding to the given gatev1.HTTPBackendRef.
 // Note that the returned dynamic.Service config can be nil (for cross-provider, internal services, and backendFunc).
-func (p *Provider) loadService(gatewayName, gatewayNamespace string, listener gatewayListener, conf *dynamic.Configuration, routerName string, route *gatev1.HTTPRoute, backendIndex int, backendRef gatev1.HTTPBackendRef, pathMatch *gatev1.HTTPPathMatch, statusReport *statusReport) (string, *metav1.Condition) {
+func (p *Provider) loadService(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, conf *dynamic.Configuration, routerName string, route *gatev1.HTTPRoute, backendIndex int, backendRef gatev1.HTTPBackendRef, backendSource, ruleSource dynamic.KubernetesRef, pathMatch *gatev1.HTTPPathMatch, responseHeaderTimeout ptypes.Duration, statusReport *StatusReport) (string, *metav1.Condition) {
 	kind := ptr.Deref(backendRef.Kind, kindService)
 
 	group := groupCore
@@ -306,7 +375,7 @@ func (p *Provider) loadService(gatewayName, gatewayNamespace string, listener ga
 		}
 	}
 
-	middlewares, err := p.loadMiddlewares(conf, route.Namespace, serviceName, backendRef.Filters, pathMatch)
+	middlewares, err := p.loadMiddlewares(ctx, gatewayName, gatewayNamespace, listener, conf, serviceName, route, backendSource, backendRef.Filters, pathMatch, statusReport)
 	if err != nil {
 		return serviceName, &metav1.Condition{
 			Type:               string(gatev1.RouteConditionResolvedRefs),
@@ -352,9 +421,21 @@ func (p *Provider) loadService(gatewayName, gatewayNamespace string, listener ga
 		}
 	}
 
-	lb, st, errCondition := p.loadHTTPServers(gatewayName, gatewayNamespace, namespace, route, backendRef, listener, statusReport)
+	lb, st, metadata, errCondition := p.loadHTTPServers(gatewayName, gatewayNamespace, namespace, route, backendRef, listener, statusReport)
 	if errCondition != nil {
 		return serviceName, errCondition
+	}
+
+	if responseHeaderTimeout > 0 {
+		timeoutsSource := dynamic.MakeKubernetesRef(route, ruleSource.Path+"/timeouts")
+		if st == nil {
+			st = &dynamic.ServersTransport{Metadata: k8s.NewMetadata(timeoutsSource)}
+		}
+		st.Metadata.Kubernetes.Sources.Add(timeoutsSource)
+
+		st.ForwardingTimeouts = &dynamic.ForwardingTimeouts{}
+		st.ForwardingTimeouts.SetDefaults()
+		st.ForwardingTimeouts.ResponseHeaderTimeout = responseHeaderTimeout
 	}
 
 	if st != nil {
@@ -362,7 +443,9 @@ func (p *Provider) loadService(gatewayName, gatewayNamespace string, listener ga
 		conf.HTTP.ServersTransports[serviceName] = st
 	}
 
-	conf.HTTP.Services[serviceName] = &dynamic.Service{LoadBalancer: lb, Middlewares: middlewares}
+	metadata.Kubernetes.Sources.Add(backendSource)
+
+	conf.HTTP.Services[serviceName] = &dynamic.Service{LoadBalancer: lb, Middlewares: middlewares, Metadata: metadata}
 
 	return serviceName, nil
 }
@@ -389,7 +472,7 @@ func (p *Provider) loadHTTPBackendRef(namespace string, backendRef gatev1.HTTPBa
 	return backendFunc(string(backendRef.Name), namespace)
 }
 
-func (p *Provider) loadMiddlewares(conf *dynamic.Configuration, namespace, parentName string, filters []gatev1.HTTPRouteFilter, pathMatch *gatev1.HTTPPathMatch) ([]string, error) {
+func (p *Provider) loadMiddlewares(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, conf *dynamic.Configuration, parentName string, route *gatev1.HTTPRoute, ruleSource dynamic.KubernetesRef, filters []gatev1.HTTPRouteFilter, pathMatch *gatev1.HTTPPathMatch, statusReport *StatusReport) ([]string, error) {
 	type namedMiddleware struct {
 		Name   string
 		Config *dynamic.Middleware
@@ -403,28 +486,29 @@ func (p *Provider) loadMiddlewares(conf *dynamic.Configuration, namespace, paren
 	var middlewares []namedMiddleware
 	for i, filter := range filters {
 		name := fmt.Sprintf("%s-%s-%d", parentName, strings.ToLower(string(filter.Type)), i)
+		filterSource := dynamic.MakeKubernetesRef(route, fmt.Sprintf("%s/filters/%d", ruleSource.Path, i))
 
 		switch filter.Type {
 		case gatev1.HTTPRouteFilterRequestRedirect:
 			middlewares = append(middlewares, namedMiddleware{
 				name,
-				createRequestRedirect(filter.RequestRedirect, pm),
+				createRequestRedirect(filter.RequestRedirect, pm, filterSource),
 			})
 
 		case gatev1.HTTPRouteFilterRequestHeaderModifier:
 			middlewares = append(middlewares, namedMiddleware{
 				name,
-				createRequestHeaderModifier(filter.RequestHeaderModifier),
+				createRequestHeaderModifier(filter.RequestHeaderModifier, filterSource),
 			})
 
 		case gatev1.HTTPRouteFilterResponseHeaderModifier:
 			middlewares = append(middlewares, namedMiddleware{
 				name,
-				createResponseHeaderModifier(filter.ResponseHeaderModifier),
+				createResponseHeaderModifier(filter.ResponseHeaderModifier, filterSource),
 			})
 
 		case gatev1.HTTPRouteFilterExtensionRef:
-			name, middleware, err := p.loadHTTPRouteFilterExtensionRef(namespace, filter.ExtensionRef)
+			name, middleware, err := p.loadHTTPRouteFilterExtensionRef(route.Namespace, filter.ExtensionRef)
 			if err != nil {
 				return nil, fmt.Errorf("loading ExtensionRef filter %s: %w", filter.Type, err)
 			}
@@ -434,7 +518,7 @@ func (p *Provider) loadMiddlewares(conf *dynamic.Configuration, namespace, paren
 			})
 
 		case gatev1.HTTPRouteFilterURLRewrite:
-			middleware, err := createURLRewrite(filter.URLRewrite, pm)
+			middleware, err := createURLRewrite(filter.URLRewrite, pm, filterSource)
 			if err != nil {
 				return nil, fmt.Errorf("invalid filter %s: %w", filter.Type, err)
 			}
@@ -446,7 +530,19 @@ func (p *Provider) loadMiddlewares(conf *dynamic.Configuration, namespace, paren
 		case gatev1.HTTPRouteFilterCORS:
 			middlewares = append(middlewares, namedMiddleware{
 				name,
-				createCORS(filter.CORS),
+				createCORS(filter.CORS, filterSource),
+			})
+
+		case gatev1.HTTPRouteFilterRequestMirror:
+			middleware, err := p.loadRequestMirror(ctx, gatewayName, gatewayNamespace, listener, conf, name, route, filterSource, filter.RequestMirror, pathMatch, statusReport)
+			if err != nil {
+				// As per the spec, an invalid mirror is dropped without failing the request.
+				log.Ctx(ctx).Debug().Err(err).Msg("Dropping RequestMirror filter")
+				continue
+			}
+			middlewares = append(middlewares, namedMiddleware{
+				name,
+				middleware,
 			})
 
 		default:
@@ -485,10 +581,10 @@ func (p *Provider) loadHTTPRouteFilterExtensionRef(namespace string, extensionRe
 	return filterFunc(string(extensionRef.Name), namespace)
 }
 
-func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace string, route *gatev1.HTTPRoute, backendRef gatev1.HTTPBackendRef, listener gatewayListener, statusReport *statusReport) (*dynamic.ServersLoadBalancer, *dynamic.ServersTransport, *metav1.Condition) {
-	backendAddresses, svcPort, err := p.getBackendAddresses(namespace, backendRef.BackendRef)
+func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace string, route *gatev1.HTTPRoute, backendRef gatev1.HTTPBackendRef, listener gatewayListener, statusReport *StatusReport) (*dynamic.ServersLoadBalancer, *dynamic.ServersTransport, *dynamic.ServiceMetadata, *metav1.Condition) {
+	backendAddresses, svcPort, metadata, err := p.getBackendAddresses(namespace, backendRef.BackendRef)
 	if err != nil {
-		return nil, nil, &metav1.Condition{
+		return nil, nil, nil, &metav1.Condition{
 			Type:               string(gatev1.RouteConditionResolvedRefs),
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: route.Generation,
@@ -498,9 +594,9 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 		}
 	}
 
-	backendTLSPolicies, err := p.client.ListBackendTLSPoliciesForService(namespace, string(backendRef.Name))
+	backendTLSPolicies, err := p.k8sClient.ListBackendTLSPoliciesForService(namespace, string(backendRef.Name))
 	if err != nil {
-		return nil, nil, &metav1.Condition{
+		return nil, nil, nil, &metav1.Condition{
 			Type:               string(gatev1.RouteConditionResolvedRefs),
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: route.Generation,
@@ -545,7 +641,8 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 
 			// Multiple BackendTLSPolicies can match the same service port, meaning that there is a conflict.
 			if serversTransport != nil {
-				policyAncestorStatus.Conditions = append(policyAncestorStatus.Conditions,
+				policyAncestorStatus.Conditions = append(
+					policyAncestorStatus.Conditions,
 					metav1.Condition{
 						Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
 						Status:             metav1.ConditionFalse,
@@ -568,7 +665,7 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 			}
 
 			var resolvedRefCondition metav1.Condition
-			serversTransport, resolvedRefCondition = p.loadServersTransport(namespace, policy)
+			serversTransport, resolvedRefCondition = p.loadServersTransport(namespace, policy, listener.BackendClientCertificates)
 
 			policyAncestorStatus.Conditions = append(policyAncestorStatus.Conditions, resolvedRefCondition)
 			if resolvedRefCondition.Status == metav1.ConditionFalse {
@@ -594,7 +691,7 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 			// When something wen wrong during the loading of a ServersTransport,
 			// we stop here and return a route condition error.
 			if resolvedRefCondition.Status == metav1.ConditionFalse {
-				return nil, nil, &metav1.Condition{
+				return nil, nil, nil, &metav1.Condition{
 					Type:               string(gatev1.RouteConditionResolvedRefs),
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: route.Generation,
@@ -602,6 +699,10 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 					Reason:             string(gatev1.RouteReasonRefNotPermitted),
 					Message:            fmt.Sprintf("Cannot apply BackendTLSPolicy for Service %s/%s: %s", namespace, string(backendRef.Name), resolvedRefCondition.Message),
 				}
+			}
+
+			if len(listener.BackendClientCertificates) > 0 {
+				serversTransport.Metadata.Kubernetes.Sources.Add(listener.BackendTLSSource)
 			}
 		}
 	}
@@ -615,7 +716,7 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 	if serversTransport == nil {
 		protocol, err = getHTTPServiceProtocol(svcPort)
 		if err != nil {
-			return nil, nil, &metav1.Condition{
+			return nil, nil, nil, &metav1.Condition{
 				Type:               string(gatev1.RouteConditionResolvedRefs),
 				Status:             metav1.ConditionFalse,
 				ObservedGeneration: route.Generation,
@@ -631,12 +732,14 @@ func (p *Provider) loadHTTPServers(gatewayName, gatewayNamespace, namespace stri
 			URL: fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(ba.IP, strconv.Itoa(int(ba.Port)))),
 		})
 	}
-	return lb, serversTransport, nil
+	return lb, serversTransport, metadata, nil
 }
 
-func (p *Provider) loadServersTransport(namespace string, policy *gatev1.BackendTLSPolicy) (*dynamic.ServersTransport, metav1.Condition) {
+func (p *Provider) loadServersTransport(namespace string, policy *gatev1.BackendTLSPolicy, clientCertificates tls.Certificates) (*dynamic.ServersTransport, metav1.Condition) {
 	st := &dynamic.ServersTransport{
-		ServerName: string(policy.Spec.Validation.Hostname),
+		ServerName:   string(policy.Spec.Validation.Hostname),
+		Certificates: clientCertificates,
+		Metadata:     k8s.NewMetadata(dynamic.MakeKubernetesRef(policy, "/spec")),
 	}
 
 	if len(policy.Spec.Validation.SubjectAltNames) > 0 {
@@ -681,21 +784,47 @@ func (p *Provider) loadServersTransport(namespace string, policy *gatev1.Backend
 	}
 
 	for _, caCertRef := range policy.Spec.Validation.CACertificateRefs {
-		if (caCertRef.Group != "" && caCertRef.Group != groupCore) || (caCertRef.Kind != kindConfigMap && caCertRef.Kind != kindSecret) {
+		isConfigMapOrSecret := (caCertRef.Group == "" || caCertRef.Group == groupCore) && (caCertRef.Kind == kindConfigMap || caCertRef.Kind == kindSecret)
+		isClusterTrustBundle := caCertRef.Group == groupCertificates && caCertRef.Kind == kindClusterTrustBundle
+
+		if !isClusterTrustBundle && !isConfigMapOrSecret {
 			return nil, metav1.Condition{
 				Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
 				Status:             metav1.ConditionFalse,
 				ObservedGeneration: policy.Generation,
 				LastTransitionTime: metav1.Now(),
 				Reason:             string(gatev1.BackendTLSPolicyReasonInvalidKind),
-				Message:            "Only ConfigMaps and Secrets are supported",
+				Message:            "Only ConfigMaps, Secrets, and ClusterTrustBundles are supported",
+			}
+		}
+
+		// GEP-5075 requires the InvalidKind reason when the cluster does not serve the ClusterTrustBundle API.
+		if isClusterTrustBundle && !p.k8sClient.clusterTrustBundleAPIServed {
+			return nil, metav1.Condition{
+				Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: policy.Generation,
+				LastTransitionTime: metav1.Now(),
+				Reason:             string(gatev1.BackendTLSPolicyReasonInvalidKind),
+				Message:            "ClusterTrustBundles are not supported, the cluster does not serve the certificates.k8s.io/v1 API",
+			}
+		}
+
+		if isClusterTrustBundle && !p.k8sClient.clusterTrustBundleAllowed {
+			return nil, metav1.Condition{
+				Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: policy.Generation,
+				LastTransitionTime: metav1.Now(),
+				Reason:             string(gatev1.BackendTLSPolicyReasonInvalidKind),
+				Message:            "ClusterTrustBundles are not supported, Traefik is not allowed to list and watch clustertrustbundles",
 			}
 		}
 
 		var caCRT string
 		switch caCertRef.Kind {
 		case kindConfigMap:
-			configmap, err := p.client.GetConfigMap(namespace, string(caCertRef.Name))
+			configmap, err := p.k8sClient.GetConfigMap(namespace, string(caCertRef.Name))
 			if err != nil {
 				return nil, metav1.Condition{
 					Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
@@ -708,7 +837,7 @@ func (p *Provider) loadServersTransport(namespace string, policy *gatev1.Backend
 			}
 			caCRT = configmap.Data["ca.crt"]
 		case kindSecret:
-			secret, err := p.client.GetSecret(namespace, string(caCertRef.Name))
+			secret, err := p.k8sClient.GetSecret(namespace, string(caCertRef.Name))
 			if err != nil {
 				return nil, metav1.Condition{
 					Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
@@ -720,6 +849,32 @@ func (p *Provider) loadServersTransport(namespace string, policy *gatev1.Backend
 				}
 			}
 			caCRT = string(secret.Data["ca.crt"])
+
+		case kindClusterTrustBundle:
+			ctb, err := p.k8sClient.GetClusterTrustBundle(string(caCertRef.Name))
+			if err != nil {
+				return nil, metav1.Condition{
+					Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: policy.Generation,
+					LastTransitionTime: metav1.Now(),
+					Reason:             string(gatev1.BackendTLSPolicyReasonInvalidCACertificateRef),
+					Message:            fmt.Sprintf("Cannot get ClusterTrustBundle %s: %s", string(caCertRef.Name), err),
+				}
+			}
+
+			if ctb.Spec.TrustBundle == "" {
+				return nil, metav1.Condition{
+					Type:               string(gatev1.BackendTLSPolicyConditionResolvedRefs),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: policy.Generation,
+					LastTransitionTime: metav1.Now(),
+					Reason:             string(gatev1.BackendTLSPolicyReasonInvalidCACertificateRef),
+					Message:            fmt.Sprintf("ClusterTrustBundle %s has an empty trustBundle", string(caCertRef.Name)),
+				}
+			}
+
+			caCRT = ctb.Spec.TrustBundle
 		}
 
 		if caCRT == "" {
@@ -885,7 +1040,7 @@ func buildQueryParamRules(queryParams []gatev1.HTTPQueryParamMatch) ([]string, i
 
 // createRequestHeaderModifier does not enforce/check the configuration,
 // as the spec indicates that either the webhook or CEL (since v1.0 GA Release) should enforce that.
-func createRequestHeaderModifier(filter *gatev1.HTTPHeaderFilter) *dynamic.Middleware {
+func createRequestHeaderModifier(filter *gatev1.HTTPHeaderFilter, filterSource dynamic.KubernetesRef) *dynamic.Middleware {
 	sets := map[string]string{}
 	for _, header := range filter.Set {
 		sets[string(header.Name)] = header.Value
@@ -902,12 +1057,13 @@ func createRequestHeaderModifier(filter *gatev1.HTTPHeaderFilter) *dynamic.Middl
 			Add:    adds,
 			Remove: filter.Remove,
 		},
+		Metadata: k8s.NewMetadata(filterSource),
 	}
 }
 
 // createResponseHeaderModifier does not enforce/check the configuration,
 // as the spec indicates that either the webhook or CEL (since v1.0 GA Release) should enforce that.
-func createResponseHeaderModifier(filter *gatev1.HTTPHeaderFilter) *dynamic.Middleware {
+func createResponseHeaderModifier(filter *gatev1.HTTPHeaderFilter, filterSource dynamic.KubernetesRef) *dynamic.Middleware {
 	sets := map[string]string{}
 	for _, header := range filter.Set {
 		sets[string(header.Name)] = header.Value
@@ -924,10 +1080,11 @@ func createResponseHeaderModifier(filter *gatev1.HTTPHeaderFilter) *dynamic.Midd
 			Add:    adds,
 			Remove: filter.Remove,
 		},
+		Metadata: k8s.NewMetadata(filterSource),
 	}
 }
 
-func createRequestRedirect(filter *gatev1.HTTPRequestRedirectFilter, pathMatch gatev1.HTTPPathMatch) *dynamic.Middleware {
+func createRequestRedirect(filter *gatev1.HTTPRequestRedirectFilter, pathMatch gatev1.HTTPPathMatch, filterSource dynamic.KubernetesRef) *dynamic.Middleware {
 	var hostname *string
 	if filter.Hostname != nil {
 		hostname = new(string(*filter.Hostname))
@@ -963,10 +1120,11 @@ func createRequestRedirect(filter *gatev1.HTTPRequestRedirectFilter, pathMatch g
 			PathPrefix: pathPrefix,
 			StatusCode: ptr.Deref(filter.StatusCode, http.StatusFound),
 		},
+		Metadata: k8s.NewMetadata(filterSource),
 	}
 }
 
-func createURLRewrite(filter *gatev1.HTTPURLRewriteFilter, pathMatch gatev1.HTTPPathMatch) (*dynamic.Middleware, error) {
+func createURLRewrite(filter *gatev1.HTTPURLRewriteFilter, pathMatch gatev1.HTTPPathMatch, filterSource dynamic.KubernetesRef) (*dynamic.Middleware, error) {
 	if filter.Path == nil && filter.Hostname == nil {
 		return nil, errors.New("empty configuration")
 	}
@@ -994,10 +1152,11 @@ func createURLRewrite(filter *gatev1.HTTPURLRewriteFilter, pathMatch gatev1.HTTP
 			Path:       path,
 			PathPrefix: pathPrefix,
 		},
+		Metadata: k8s.NewMetadata(filterSource),
 	}, nil
 }
 
-func createCORS(filter *gatev1.HTTPCORSFilter) *dynamic.Middleware {
+func createCORS(filter *gatev1.HTTPCORSFilter, filterSource dynamic.KubernetesRef) *dynamic.Middleware {
 	var allowOrigins, allowOriginsRegex []string
 	for _, origin := range filter.AllowOrigins {
 		if prefix, suffix, found := strings.Cut(string(origin), "*"); found {
@@ -1040,7 +1199,32 @@ func createCORS(filter *gatev1.HTTPCORSFilter) *dynamic.Middleware {
 			AccessControlExposeHeaders:        exposeHeaders,
 			AccessControlMaxAge:               new(int64(filter.MaxAge)),
 		},
+		Metadata: k8s.NewMetadata(filterSource),
 	}
+}
+
+func createRetry(ctx context.Context, retry *gatev1.HTTPRouteRetry, maxRequestBodyBytes int64) *dynamic.Middleware {
+	// The Gateway API attempts are the number of retries,
+	// whereas the Traefik ones also count the initial request, hence the +1.
+	r := &dynamic.Retry{
+		Attempts:            ptr.Deref(retry.Attempts, 1) + 1,
+		MaxRequestBodyBytes: &maxRequestBodyBytes,
+	}
+
+	for _, code := range retry.Codes {
+		r.Status = append(r.Status, strconv.Itoa(int(code)))
+	}
+
+	if retry.Backoff != nil {
+		// The CRD validation guarantees a valid GEP-2257 duration string.
+		if backoff, err := time.ParseDuration(string(*retry.Backoff)); err != nil {
+			log.Ctx(ctx).Error().Err(err).Msg("Ignoring HTTPRoute retry.backoff: invalid duration")
+		} else {
+			r.InitialInterval = ptypes.Duration(backoff)
+		}
+	}
+
+	return &dynamic.Middleware{Retry: r}
 }
 
 func getHTTPServiceProtocol(portSpec corev1.ServicePort) (string, error) {
@@ -1049,11 +1233,8 @@ func getHTTPServiceProtocol(portSpec corev1.ServicePort) (string, error) {
 	}
 
 	if portSpec.AppProtocol == nil {
-		protocol := schemeHTTP
-		if portSpec.Port == 443 || strings.HasPrefix(portSpec.Name, schemeHTTPS) {
-			protocol = schemeHTTPS
-		}
-		return protocol, nil
+		// Without an appProtocol the backend is assumed to serve plain HTTP.
+		return schemeHTTP, nil
 	}
 
 	switch ap := strings.ToLower(*portSpec.AppProtocol); ap {
@@ -1097,4 +1278,42 @@ func mergeHTTPConfiguration(from, to *dynamic.Configuration) {
 		to.HTTP.ServersTransports = map[string]*dynamic.ServersTransport{}
 	}
 	maps.Copy(to.HTTP.ServersTransports, from.HTTP.ServersTransports)
+}
+
+// loadRequestMirror returns the middleware mirroring the requests to the backend of the given filter.
+func (p *Provider) loadRequestMirror(ctx context.Context, gatewayName, gatewayNamespace string, listener gatewayListener, conf *dynamic.Configuration, name string, route *gatev1.HTTPRoute, filterSource dynamic.KubernetesRef, filter *gatev1.HTTPRequestMirrorFilter, pathMatch *gatev1.HTTPPathMatch, statusReport *StatusReport) (*dynamic.Middleware, error) {
+	if filter == nil {
+		return nil, errors.New("missing configuration")
+	}
+
+	mirrorBackendRef := gatev1.HTTPBackendRef{BackendObjectReference: filter.BackendRef}
+	backendSource := dynamic.MakeKubernetesRef(route, filterSource.Path+"/requestMirror/backendRef")
+	serviceName, errCondition := p.loadService(ctx, gatewayName, gatewayNamespace, listener, conf, name, route, 0, mirrorBackendRef, backendSource, dynamic.KubernetesRef{}, pathMatch, 0, statusReport)
+	if errCondition != nil {
+		return nil, errors.New(errCondition.Message)
+	}
+
+	// When neither the percent nor the fraction is set, all the requests are mirrored.
+	var numerator, denominator int64 = 1, 1
+	switch {
+	case filter.Percent != nil:
+		numerator, denominator = min(max(int64(*filter.Percent), 0), 100), 100
+
+	case filter.Fraction != nil:
+		denominator = int64(ptr.Deref(filter.Fraction.Denominator, 100))
+		if denominator <= 0 {
+			numerator, denominator = 0, 1
+		} else {
+			numerator = min(max(int64(filter.Fraction.Numerator), 0), denominator)
+		}
+	}
+
+	return &dynamic.Middleware{
+		RequestMirror: &dynamic.RequestMirror{
+			Service:     serviceName,
+			Numerator:   numerator,
+			Denominator: denominator,
+		},
+		Metadata: k8s.NewMetadata(filterSource),
+	}, nil
 }

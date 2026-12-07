@@ -19,6 +19,7 @@ import (
 
 	"github.com/containous/alice"
 	gokitmetrics "github.com/go-kit/kit/metrics"
+	"github.com/go-kit/kit/metrics/discard"
 	"github.com/pires/go-proxyproto"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -33,7 +34,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/proxy/fast"
 	"github.com/traefik/traefik/v3/pkg/safe"
 	tcprouter "github.com/traefik/traefik/v3/pkg/server/router/tcp"
-	"github.com/traefik/traefik/v3/pkg/server/service"
+	"github.com/traefik/traefik/v3/pkg/server/service/kerberos"
 	"github.com/traefik/traefik/v3/pkg/tcp"
 	"github.com/traefik/traefik/v3/pkg/types"
 )
@@ -548,6 +549,10 @@ func buildListener(ctx context.Context, name string, config *static.EntryPoint) 
 }
 
 func newConnectionTracker(openConnectionsGauge gokitmetrics.Gauge) *connectionTracker {
+	if openConnectionsGauge == nil {
+		openConnectionsGauge = discard.NewGauge()
+	}
+
 	return &connectionTracker{
 		conns:                make(map[net.Conn]struct{}),
 		openConnectionsGauge: openConnectionsGauge,
@@ -563,20 +568,29 @@ type connectionTracker struct {
 
 // AddConnection add a connection in the tracked connections list.
 func (c *connectionTracker) AddConnection(conn net.Conn) {
-	defer c.syncOpenConnectionGauge()
-
 	c.connsMu.Lock()
+	defer c.connsMu.Unlock()
+
+	if _, ok := c.conns[conn]; ok {
+		return
+	}
+
 	c.conns[conn] = struct{}{}
-	c.connsMu.Unlock()
+	c.openConnectionsGauge.Add(1)
 }
 
 // RemoveConnection remove a connection from the tracked connections list.
 func (c *connectionTracker) RemoveConnection(conn net.Conn) {
-	defer c.syncOpenConnectionGauge()
-
 	c.connsMu.Lock()
+	defer c.connsMu.Unlock()
+
+	// The connection is already removed when the tracker is closed.
+	if _, ok := c.conns[conn]; !ok {
+		return
+	}
+
 	delete(c.conns, conn)
-	c.connsMu.Unlock()
+	c.openConnectionsGauge.Add(-1)
 }
 
 // Shutdown wait for the connection closing.
@@ -604,18 +618,8 @@ func (c *connectionTracker) Close() {
 			log.Error().Err(err).Msg("Error while closing connection")
 		}
 		delete(c.conns, conn)
+		c.openConnectionsGauge.Add(-1)
 	}
-}
-
-// syncOpenConnectionGauge updates openConnectionsGauge value with the conns map length.
-func (c *connectionTracker) syncOpenConnectionGauge() {
-	if c.openConnectionsGauge == nil {
-		return
-	}
-
-	c.connsMu.RLock()
-	c.openConnectionsGauge.Set(float64(len(c.conns)))
-	c.connsMu.RUnlock()
 }
 
 func (c *connectionTracker) isEmpty() bool {
@@ -700,6 +704,8 @@ func newHTTPServer(ctx context.Context, ln net.Listener, configuration *static.E
 
 	handler = denyFragment(handler)
 
+	handler = denyConnect(handler)
+
 	switch configuration.HTTP.AliasHeadersStrategy {
 	case "":
 		// The aliasHeadersStrategy option is not configured, fall back on the deprecated underscoreHeadersStrategy option.
@@ -729,12 +735,17 @@ func newHTTPServer(ctx context.Context, ln net.Listener, configuration *static.E
 
 	handler = populateRequestTLS(handler)
 
+	// The round trippers and connection pools dedicated to a connection (Kerberos or NTLM) are only reachable from its
+	// context, which is kept until the ConnState hook reports the connection closed to release them.
+	var transportConnContexts connContexts
+
 	var connContext multipleConnContext
 	connContext.AddConnContextFunc(func(ctx context.Context, c net.Conn) context.Context {
 		// This adds an empty struct in order to store a RoundTripper in the ConnContext in case of Kerberos or NTLM.
-		ctx = service.AddTransportOnContext(ctx)
+		ctx = kerberos.AddTransportOnContext(ctx)
 		// Same as above for the FastProxy connection pools, storing a dedicated pool in case of Kerberos or NTLM.
 		ctx = fast.AddConnPoolsOnContext(ctx)
+		transportConnContexts.add(ctx, c)
 
 		if tlsConn, ok := c.(*tls.Conn); ok {
 			ctx = context.WithValue(ctx, tlsConnKey{}, tlsConn)
@@ -760,9 +771,16 @@ func newHTTPServer(ctx context.Context, ln net.Listener, configuration *static.E
 		})
 	}
 
-	var connState func(c net.Conn, state http.ConnState)
-	if debugConnection {
-		connState = func(c net.Conn, state http.ConnState) {
+	connState := func(c net.Conn, state http.ConnState) {
+		// A hijacked connection never reports the closed state, and serves no further request.
+		if state == http.StateClosed || state == http.StateHijacked {
+			if ctx, ok := transportConnContexts.remove(c); ok {
+				kerberos.ReleaseTransportOnContext(ctx)
+				fast.ReleaseConnPoolsOnContext(ctx)
+			}
+		}
+
+		if debugConnection {
 			clientConnectionStatesMu.Lock()
 			if clientConnectionStates[getConnKey(c)] != nil {
 				clientConnectionStates[getConnKey(c)].State = state.String()
@@ -772,13 +790,14 @@ func newHTTPServer(ctx context.Context, ln net.Listener, configuration *static.E
 	}
 
 	serverHTTP := &http.Server{
-		Protocols:      &protocols,
-		Handler:        handler,
-		ErrorLog:       stdlog.New(logs.NoLevel(log.Logger, zerolog.DebugLevel), "", 0),
-		ReadTimeout:    time.Duration(configuration.Transport.RespondingTimeouts.ReadTimeout),
-		WriteTimeout:   time.Duration(configuration.Transport.RespondingTimeouts.WriteTimeout),
-		IdleTimeout:    time.Duration(configuration.Transport.RespondingTimeouts.IdleTimeout),
-		MaxHeaderBytes: configuration.HTTP.MaxHeaderBytes,
+		Protocols:           &protocols,
+		Handler:             handler,
+		ErrorLog:            stdlog.New(logs.NoLevel(log.Logger, zerolog.DebugLevel), "", 0),
+		ReadTimeout:         time.Duration(configuration.Transport.RespondingTimeouts.ReadTimeout),
+		WriteTimeout:        time.Duration(configuration.Transport.RespondingTimeouts.WriteTimeout),
+		IdleTimeout:         time.Duration(configuration.Transport.RespondingTimeouts.IdleTimeout),
+		MaxHeaderBytes:      configuration.HTTP.MaxHeaderBytes,
+		MaxHeaderValueCount: configuration.HTTP.MaxHeaderValueCount,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:      int(configuration.HTTP2.MaxConcurrentStreams),
 			MaxDecoderHeaderTableSize: int(configuration.HTTP2.MaxDecoderHeaderTableSize),
@@ -870,6 +889,21 @@ func denyFragment(h http.Handler) http.Handler {
 		if strings.Contains(req.URL.RawPath, "#") {
 			log.Debug().Msgf("Rejecting request because it contains a fragment in the URL path: %s", req.URL.RawPath)
 			rw.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+
+		h.ServeHTTP(rw, req)
+	})
+}
+
+// denyConnect rejects the CONNECT requests, whatever the HTTP version.
+// CONNECT tunnels are not supported, and forwarding them without a dedicated handling is unsafe.
+func denyConnect(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodConnect {
+			log.Debug().Msg("Rejecting CONNECT request: CONNECT tunnels are not supported")
+			rw.WriteHeader(http.StatusNotImplemented)
 
 			return
 		}
@@ -972,11 +1006,32 @@ func encodeQuerySemicolons(h http.Handler) http.Handler {
 }
 
 // sanitizePath removes the "..", "." and duplicate slash segments from the URL according to https://datatracker.ietf.org/doc/html/rfc3986#section-6.2.2.3.
+// The path parameters of the "..;", ".;" and ";" segments are removed first, as backends stripping path parameters (Servlet containers, Spring, ...) resolve them as dot-segments or duplicate slashes.
 // It cleans the request URL Path and RawPath, and updates the request URI.
 func sanitizePath(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		r2 := new(http.Request)
 		*r2 = *req
+
+		// Removes the path parameters of the dot-segments and empty segments, so that JoinPath collapses them.
+		if escapedPath := req.URL.EscapedPath(); strings.Contains(escapedPath, ";") {
+			segments := strings.Split(escapedPath, "/")
+			for i, segment := range segments {
+				switch {
+				case strings.HasPrefix(segment, "..;"):
+					segments[i] = ".."
+				case strings.HasPrefix(segment, ".;"):
+					segments[i] = "."
+				case strings.HasPrefix(segment, ";"):
+					segments[i] = ""
+				}
+			}
+
+			r2.URL = new(url.URL)
+			*r2.URL = *req.URL
+			r2.URL.RawPath = strings.Join(segments, "/")
+			r2.URL.Path, _ = url.PathUnescape(r2.URL.RawPath)
+		}
 
 		// Cleans the URL raw path and path.
 		r2.URL = r2.URL.JoinPath()

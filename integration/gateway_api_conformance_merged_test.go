@@ -82,7 +82,7 @@ func (s *GatewayAPIConformanceMergedSuite) SetupSuite() {
 	s.k3sContainer, err = k3s.Run(
 		ctx,
 		k3sImage,
-		k3s.WithManifest("./fixtures/gateway-api-conformance/00-experimental-v1.6.3.yml"),
+		k3s.WithManifest("./fixtures/gateway-api-conformance/00-experimental-v1.7.0.yml"),
 		k3s.WithManifest("./fixtures/gateway-api-conformance/merged/01-rbac.yml"),
 		k3s.WithManifest("./fixtures/gateway-api-conformance/merged/02-traefik.yml"),
 		network.WithNetwork(nil, s.network),
@@ -185,15 +185,21 @@ func (s *GatewayAPIConformanceMergedSuite) TestK8sGatewayAPIConformanceMerged() 
 				ksuite.GatewayTCPConformanceProfileName,
 			},
 			// GatewayInfrastructure gates GatewayInvalidParametersRef, which a single Traefik instance satisfies.
-			SupportedFeatures: slices.Concat(gateway.SupportedFeatures(), []features.FeatureName{
+			// The Traefik instance runs with the experimentalChannel option enabled.
+			SupportedFeatures: slices.Concat(gateway.SupportedFeatures(true), []features.FeatureName{
 				features.SupportGatewayInfrastructure,
 			}),
 			// The following tests are skipped because they require features that a single Traefik instance
 			// cannot satisfy in merged mode cause they enforce having an operator.
 			SkipTests: []string{
 				tests.HTTPRouteMultipleGateways.ShortName,
+				tests.GRPCRouteMultipleGateways.ShortName,
 				tests.TLSRouteHostnameIntersection.ShortName,
 				tests.GatewayInfrastructureMetadata.ShortName,
+				tests.GatewayFrontendClientCertificateValidation.ShortName,
+				tests.GatewayFrontendClientCertificateValidationInsecureFallback.ShortName,
+				tests.GatewayFrontendInvalidDefaultClientCertificateValidation.ShortName,
+				tests.GatewayInvalidFrontendClientCertificateValidation.ShortName,
 			},
 		},
 	})
